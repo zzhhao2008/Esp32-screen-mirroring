@@ -998,7 +998,7 @@ bool lcd_init() {
 
   esp_lcd_panel_invert_color(lcd_panel, true);
   esp_lcd_panel_swap_xy(lcd_panel, true);
-  esp_lcd_panel_mirror(lcd_panel, false, true);
+  esp_lcd_panel_mirror(lcd_panel, true,false);
   esp_lcd_panel_disp_on_off(lcd_panel, true);
   delay(100);
   Serial.println("[LCD] ST7789 initialized (LuatOS QLCD style)");
