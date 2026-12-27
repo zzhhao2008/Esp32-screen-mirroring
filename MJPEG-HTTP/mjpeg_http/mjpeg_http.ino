@@ -4,7 +4,7 @@
  * 由 v3(WebSocket 私有协议)改造而来,显示/触摸硬件部分 1:1 保留:
  *   - 屏幕: ST7789 320x240 SPI(esp_lcd 驱动,引脚与 v3 相同)
  *   - 触摸: FT6336U I2C(I2C 地址 0x38)
- *   - 解码: TJpg_Decoder(软件 JPEG -> RGB565 -> esp_lcd 分块绘制)
+ *   - 解码: JPEGDEC(bitbank2,启用 ESP32-S3 PIE SIMD 加速 -> RGB565 -> esp_lcd 分块绘制)
  *
  * 协议:标准 MJPEG over HTTP,支持两种工作模式(通过 STREAM_MODE 选择):
  *
@@ -24,11 +24,12 @@
  * 流解析不依赖 boundary / Content-Length,统一扫描 JPEG 的 SOI(FF D8)/EOI(FF D9)标记切帧,
  * 因此 raw MJPEG、multipart/x-mixed-replace、chunked 三种封装都能直接吃。
  *
- * 所需 Arduino 库: TJpg_Decoder(Bodmer)  其余(WiFi/Wire)为 esp32 核心自带
+ * 所需 Arduino 库: JPEGDEC(bitbank2,需 >=1.6.0 含 ESP32-S3 SIMD;会自动安装依赖 bb_spi_lcd)
+ *                  其余(WiFi/Wire)为 esp32 核心自带
  * 板子设置: ESP32S3,开启 PSRAM(OPI),Flash 分区建议 Huge APP
  **************************************************************************************************/
 
-#include <TJpg_Decoder.h>
+#include <JPEGDEC.h>
 #include <WiFi.h>
 #include <Wire.h>
 
@@ -66,13 +67,13 @@ static esp_lcd_panel_io_handle_t lcd_io = NULL;
 static esp_lcd_panel_handle_t lcd_panel = NULL;
 
 // ================= 用户配置区 =================
-const char* ssid     = "P70PP";          // WiFi 名称(与 v3 相同)
-const char* password = "12345678.";   // WiFi 密码
+const char* ssid     = "ZZH2.4";          // WiFi 名称(与 v3 相同)
+const char* password = "18353397305";   // WiFi 密码
 
 // 工作模式选择
 #define STREAM_MODE_PULL  0
 #define STREAM_MODE_PUSH  1
-#define STREAM_MODE       STREAM_MODE_PULL   // 改成 STREAM_MODE_PUSH 即切换为推流接收模式
+#define STREAM_MODE       STREAM_MODE_PUSH   // 改成 STREAM_MODE_PUSH 即切换为推流接收模式
 
 // ---- PULL 模式参数:要去拉流的 MJPEG 地址 ----
 const char*    PULL_HOST = "192.168.43.1";  // 发送端 IP(例如开了 Screen Stream Mirroring 的手机)
@@ -97,7 +98,7 @@ const uint16_t PUSH_PORT = 8080;
 #define AUTO_ROTATE 0   // 1=启用(推荐) 0=关闭
 
 // ---- SPI 时钟:40MHz 已验证稳定;想再提速可改 80*1000*1000(个别屏会花屏,回退即可)
-#define LCD_PCLK_HZ (80 * 1000 * 1000)
+#define LCD_PCLK_HZ (60 * 1000 * 1000)
 
 
 // ---------- FT6336U I2C 电容触摸配置(与 v3 完全相同) ----------
@@ -123,9 +124,17 @@ const char*    TOUCH_PATH = "/touch";
 
 // ---------- 前向声明(供流任务/扫描器提前调用) ----------
 void decode_and_draw();
-const char* jresult_str(JRESULT r);
+const char* jerr_str(int err);
+int jpegDraw(JPEGDRAW *pDraw);
+static void lcd_draw_bitmap_sync(int x0, int y0, int x1, int y1, const void *data);
+
+// JPEGDEC 解码器实例(内部约 17.5KB DRAM,自动启用 ESP32-S3 PIE SIMD 颜色转换与反量化)
+static JPEGDEC jpegDec;
 
 // ---------- 内嵌 5x7 ASCII 字体(与 v3 相同) ----------
+// 格式:Adafruit/TFT_eSPI glcdfont 的「列优先 + LSB 在顶」位图:
+//   每个字符 5 字节 = 5 列(col 0..4),每字节 bit0=顶行 .. bit6=底行(共 7 行),bit7 未用。
+//   drawText 必须按此格式取位,否则会显示成乱码(详见 drawText 注释)。
 static const uint8_t FONT5X7[95][5] = {
   0x00, 0x00, 0x00, 0x00, 0x00, // ' '
   0x00, 0x00, 0x5F, 0x00, 0x00, // '!'
@@ -166,7 +175,7 @@ static const uint8_t FONT5X7[95][5] = {
   0x7F, 0x41, 0x41, 0x41, 0x3E, // 'D'
   0x7F, 0x49, 0x49, 0x49, 0x41, // 'E'
   0x7F, 0x09, 0x09, 0x09, 0x01, // 'F'
-  0x3E, 0x41, 0x51, 0x73, 0x47, // 'G'
+  0x3E, 0x41, 0x41, 0x51, 0x73, // 'G'
   0x7F, 0x08, 0x08, 0x08, 0x7F, // 'H'
   0x00, 0x41, 0x7F, 0x41, 0x00, // 'I'
   0x20, 0x40, 0x41, 0x3F, 0x01, // 'J'
@@ -177,7 +186,7 @@ static const uint8_t FONT5X7[95][5] = {
   0x3E, 0x41, 0x41, 0x41, 0x3E, // 'O'
   0x7F, 0x09, 0x09, 0x09, 0x06, // 'P'
   0x3E, 0x41, 0x51, 0x21, 0x5E, // 'Q'
-  0x7F, 0x09, 0x09, 0x09, 0x06, // 'R'
+  0x7F, 0x09, 0x19, 0x29, 0x46, // 'R'
   0x26, 0x49, 0x49, 0x49, 0x32, // 'S'
   0x03, 0x01, 0x7F, 0x01, 0x03, // 'T'
   0x3F, 0x40, 0x40, 0x40, 0x3F, // 'U'
@@ -195,7 +204,7 @@ static const uint8_t FONT5X7[95][5] = {
   0x20, 0x54, 0x54, 0x78, 0x40, // 'a'
   0x7F, 0x28, 0x44, 0x44, 0x38, // 'b'
   0x38, 0x44, 0x44, 0x44, 0x28, // 'c'
-  0x38, 0x44, 0x44, 0x44, 0x28, // 'd'
+  0x38, 0x44, 0x44, 0x28, 0x7F, // 'd'
   0x38, 0x54, 0x54, 0x54, 0x18, // 'e'
   0x00, 0x08, 0x7E, 0x09, 0x02, // 'f'
   0x18, 0xA4, 0xA4, 0x9C, 0x78, // 'g'
@@ -234,7 +243,7 @@ void fillScreen(uint16_t color) {
   }
   for (int i = 0; i < LCD_W; i++) lineBuf[i] = color;
   for (int y = 0; y < LCD_H; y++)
-    esp_lcd_panel_draw_bitmap(lcd_panel, 0, y, LCD_W, y + 1, lineBuf);
+    lcd_draw_bitmap_sync(0, y, LCD_W, y + 1, lineBuf);
 }
 
 // 在 (x,y) 画一行文字(单行),scale 放大倍数,带背景色
@@ -246,16 +255,17 @@ void drawText(int16_t x, int16_t y, const char *s, uint16_t fg, uint16_t bg, uin
     if (!cbuf) { Serial.println("[E] charBuf alloc failed"); return; }
   }
   if (scale > MAXSCALE) scale = MAXSCALE;
-  int cw = 6 * scale, ch = 8 * scale;   // 含 1 像素间隔列
+  int cw = 6 * scale, ch = 8 * scale;   // 含 1 像素间隔列 + 1 像素间隔行
   while (*s) {
     uint8_t c = (uint8_t)*s++;
     const uint8_t *glyph = NULL;
     if (c == '\n') { x = 0; y += ch; continue; }
     if (c >= 0x20 && c <= 0x7E) glyph = FONT5X7[c - 0x20];
+    // 字库是列优先:glyph[col] 的第 col 列,bit row 决定第 row 行是否点亮
+    // (旧代码把 glyph[row] 当行、用 0x80>>col 取位,与字库方向相反且越界读到下一字符 -> 乱码)
     for (int row = 0; row < 8; row++) {
-      uint8_t bits = (glyph && row < 7) ? glyph[row] : 0;
       for (int col = 0; col < 6; col++) {
-        bool on = (col < 5) && (bits & (0x80 >> col));
+        bool on = glyph && (col < 5) && (row < 7) && ((glyph[col] >> row) & 1);
         uint16_t color = on ? fg : bg;
         for (int sy = 0; sy < scale; sy++) {
           uint16_t *dst = cbuf + (row * scale + sy) * cw + col * scale;
@@ -263,12 +273,31 @@ void drawText(int16_t x, int16_t y, const char *s, uint16_t fg, uint16_t bg, uin
         }
       }
     }
-    esp_lcd_panel_draw_bitmap(lcd_panel, x, y, x + cw, y + ch, cbuf);
+    lcd_draw_bitmap_sync(x, y, x + cw, y + ch, cbuf);
     x += cw;
   }
 }
 
 SemaphoreHandle_t spiMutex;
+static SemaphoreHandle_t lcdTransDoneSem = NULL;   // SPI DMA color 传输完成信号
+
+// IDF 5.3 的 esp_lcd_panel_io_spi 在 on_color_trans_done=NULL 时只把 color 入队就返回,
+// 不等 DMA 传完;而我们的 blockBuf/rowBand/cbuf/lineBuf 是静态复用缓冲,下一块 memcpy
+// 覆盖时上一笔 DMA 可能仍在读 -> 水平撕裂错位。注册此回调做严格同步。
+// 每次 esp_lcd_panel_draw_bitmap 只在最后一块 color 触发一次(CASET/RASET 不触发)。
+static bool lcd_on_color_trans_done(esp_lcd_panel_io_handle_t io,
+                                    esp_lcd_panel_io_event_data_t *edata, void *user_ctx) {
+  BaseType_t hpw = pdFALSE;
+  if (lcdTransDoneSem) xSemaphoreGiveFromISR(lcdTransDoneSem, &hpw);
+  return (hpw == pdTRUE);
+}
+
+// 同步绘制:等 DMA 传完再返回,确保复用缓冲可安全覆盖
+static void lcd_draw_bitmap_sync(int x0, int y0, int x1, int y1, const void *data) {
+  xSemaphoreTake(lcdTransDoneSem, 0);             // 清掉可能残留的信号
+  esp_lcd_panel_draw_bitmap(lcd_panel, x0, y0, x1, y1, data);
+  xSemaphoreTake(lcdTransDoneSem, portMAX_DELAY); // 等最后一块 color 传输完成
+}
 
 
 bool ft6336_read(uint16_t *rawX, uint16_t *rawY) {
@@ -637,10 +666,23 @@ void decode_and_draw() {
 
   uint32_t t0 = micros();
 
-  uint16_t w = 0, h = 0;
-  TJpgDec.getJpgSize(&w, &h, drawBuf, drawLen);
+  // JPEGDEC: openRAM 解析 JPEG 头(同时绑定绘制回调),拿到原始宽高
+  // 注意 openRAM 会 memset 整个状态并把 iMaxMCUs 重置为 1000,故每帧都要重设
+  if (!jpegDec.openRAM(drawBuf, (int)drawLen, jpegDraw)) {
+    Serial.printf("[DEC] openRAM failed: %s, skip frame\n", jerr_str(jpegDec.getLastError()));
+    return;
+  }
+  // 不要调用 setMaxOutputSize(1):它会把 iMCUCount 压到 1,使内部行跨度 iPitch=mcuCX
+  // (1/8 缩放下仅 2 像素),触发 JPEGDEC 缩放/MCU 写入路径在极小 iPitch 下的错位花屏。
+  // 使用默认合并整行大块(单次回调 ≤2048 像素),绘制缓冲已按此扩容。
+  // 必须是 BIG_ENDIAN:与原 TJpgDec.setSwapBytes(true) 输出字节序一致
+  // (esp_lcd 经 SPI 先发高字节;LE 会导致红蓝互换、颜色发反)
+  jpegDec.setPixelType(RGB565_BIG_ENDIAN);
+  uint16_t w = (uint16_t)jpegDec.getWidth();
+  uint16_t h = (uint16_t)jpegDec.getHeight();
   if (w == 0 || h == 0) {
-    Serial.println("[DEC] getJpgSize failed, skip frame");
+    Serial.println("[DEC] bad JPEG size, skip frame");
+    jpegDec.close();
     return;
   }
 
@@ -688,23 +730,26 @@ void decode_and_draw() {
   oyR = ((int32_t)LCD_H - (int32_t)(ih / scale)) / 2;
 #endif
 
-  TJpgDec.setJpgScale(scale);
   rotEnabled = rotate;
   rotSrcH    = (int32_t)(h / scale);   // 缩放后源图高(旋转映射用)
   rotOffX    = oxR;
   rotOffY    = oyR;
 
+  // scale ∈ {1,2,4,8},恰与 JPEGDEC 的 0/JPEG_SCALE_HALF/QUARTER/EIGHTH 数值一致
+  int options = (scale == 1) ? 0 : (int)scale;
   xSemaphoreTake(spiMutex, portMAX_DELAY);
   bandReset();
-  JRESULT r;
+  int ok;
   if (rotate) {
-    // 旋转模式:drawJpg 不加偏移,目标偏移在回调里做坐标映射
-    r = TJpgDec.drawJpg(0, 0, drawBuf, drawLen);
+    // 旋转模式:decode 不加偏移,目标偏移在回调里做坐标映射
+    ok = jpegDec.decode(0, 0, options);
   } else {
-    r = TJpgDec.drawJpg(oxR, oyR, drawBuf, drawLen);
+    ok = jpegDec.decode(oxR, oyR, options);
   }
   bandFlush();   // 冲刷行带批量绘制缓冲(仍持有 spiMutex)
   xSemaphoreGive(spiMutex);
+  int jerr = ok ? 0 : jpegDec.getLastError();
+  jpegDec.close();
 
   statFrames++;
   statWindowFrames++;
@@ -715,7 +760,7 @@ void decode_and_draw() {
     Serial.printf("[DEC] #%lu %ux%u%s scale1/%u off(%d,%d) %lu bytes result=%s decode+draw=%lu us stack HW:%u\n",
                   (unsigned long)statFrames, w, h, rotate ? " ROT90" : "", scale,
                   (int)oxR, (int)oyR,
-                  (unsigned long)drawLen, jresult_str(r), (unsigned long)dt,
+                  (unsigned long)drawLen, jerr_str(jerr), (unsigned long)dt,
                   (unsigned)uxTaskGetStackHighWaterMark(NULL));
   }
 
@@ -733,19 +778,16 @@ void decode_and_draw() {
   }
 }
 
-// JRESULT -> 可读文本(tjpgd 错误码)
-const char* jresult_str(JRESULT r) {
-  switch (r) {
-    case JDR_OK:   return "OK";
-    case JDR_INTR: return "INTR (interrupted by output function)";
-    case JDR_INP:  return "INP (insufficient input)";
-    case JDR_MEM1: return "MEM1 (workspace insufficient for image)";
-    case JDR_MEM2: return "MEM2 (streaming buffer insufficient)";
-    case JDR_PAR:  return "PAR (parameter error)";
-    case JDR_FMT1: return "FMT1 (broken JPEG data)";
-    case JDR_FMT2: return "FMT2 (right format but not supported)";
-    case JDR_FMT3: return "FMT3 (not supported JPEG standard)";
-    default:       return "UNKNOWN";
+// JPEGDEC 错误码 -> 可读文本(getLastError())
+const char* jerr_str(int err) {
+  switch (err) {
+    case 0: return "OK";
+    case JPEG_INVALID_PARAMETER:    return "INVALID_PARAMETER";
+    case JPEG_DECODE_ERROR:         return "DECODE_ERROR";
+    case JPEG_UNSUPPORTED_FEATURE:  return "UNSUPPORTED_FEATURE";
+    case JPEG_INVALID_FILE:         return "INVALID_FILE";
+    case JPEG_ERROR_MEMORY:         return "ERROR_MEMORY";
+    default:                        return "UNKNOWN";
   }
 }
 
@@ -760,7 +802,9 @@ const char* jresult_str(JRESULT r) {
 static uint16_t *blockBuf = NULL;   // 块搬运缓冲(DMA)
 static uint16_t *rowBand  = NULL;   // 行带缓冲:LCD_W x 32 像素(内部 SRAM DMA,~20KB)
 static uint16_t *rotBuf   = NULL;   // 转置缓冲(DMA)
-#define BLOCK_BUF_PX  1024
+// JPEGDEC 单次回调最多合并 MAX_BUFFERED_PIXELS=2048 像素,旋转转置后块大小不变,
+// 故旋转/搬运缓冲需 ≥2048;留余量取 4096 像素(8KB DMA),避免大块溢出花屏
+#define BLOCK_BUF_PX  4096
 #define BAND_ROWS     32
 
 static int32_t bandY = -1;          // 当前行带起始行(-1 = 无)
@@ -775,11 +819,11 @@ void bandReset() { bandY = -1; bandW = 0; bandBottom = 0; }
 void bandFlush() {
   if (bandY < 0 || bandW == 0 || bandBottom <= bandY) { bandReset(); return; }
   if (bandW == LCD_W) {
-    esp_lcd_panel_draw_bitmap(lcd_panel, 0, bandY, LCD_W, bandBottom, rowBand);
+    lcd_draw_bitmap_sync(0, bandY, LCD_W, bandBottom, rowBand);
   } else {
     for (int32_t row = bandY; row < bandBottom; row++)
-      esp_lcd_panel_draw_bitmap(lcd_panel, 0, row, bandW, row + 1,
-                                rowBand + (uint32_t)(row - bandY) * LCD_W);
+      lcd_draw_bitmap_sync(0, row, bandW, row + 1,
+                           rowBand + (uint32_t)(row - bandY) * LCD_W);
   }
   bandReset();
 }
@@ -802,12 +846,12 @@ static bool drawBlockClipped(int32_t x, int32_t y, uint16_t w, uint16_t h,
     // 小块:先整块拷进 DMA 缓冲(按 stride 取行),一次 SPI 传输
     for (uint16_t row = 0; row < h; row++)
       memcpy(blockBuf + (uint32_t)row * w, pixels + (uint32_t)row * stride, (uint32_t)w * 2);
-    esp_lcd_panel_draw_bitmap(lcd_panel, x, y, x + w, y + h, blockBuf);
+    lcd_draw_bitmap_sync(x, y, x + w, y + h, blockBuf);
   } else {
     // 超大块兜底:逐行传输
     for (uint16_t row = 0; row < h; row++) {
       memcpy(blockBuf, pixels + (uint32_t)row * stride, (uint32_t)w * 2);
-      esp_lcd_panel_draw_bitmap(lcd_panel, x, y + row, x + w, y + row + 1, blockBuf);
+      lcd_draw_bitmap_sync(x, y + row, x + w, y + row + 1, blockBuf);
     }
   }
   return true;
@@ -845,7 +889,8 @@ static bool bandAccum(int16_t x, int16_t y, uint16_t w, uint16_t h,
 
 // 旋转 90°(顺时针)路径:源块 (x,y,w,h) -> 目标块宽高互换 + 像素转置
 // 映射:dest(i列,j行) = src(第 h-1-i 行, 第 j 列);dest_x = rotOffX + rotSrcH - (y+h)
-static bool tft_output_rot(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t* bitmap) {
+// stride 为源块行跨度(JPEGDEC 中可大于有效宽 w)
+static bool tft_output_rot(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t stride, uint16_t* bitmap) {
   int32_t dx = rotOffX + rotSrcH - (int32_t)y - (int32_t)h;
   int32_t dy = rotOffY + (int32_t)x;
   uint16_t dw = h, dh = w;   // 目标块:dw 列 x dh 行
@@ -856,27 +901,41 @@ static bool tft_output_rot(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_
   }
   for (uint16_t j = 0; j < dh; j++)
     for (uint16_t i = 0; i < dw; i++)
-      rotBuf[(uint32_t)j * dw + i] = bitmap[(uint32_t)(h - 1 - i) * w + j];
+      rotBuf[(uint32_t)j * dw + i] = bitmap[(uint32_t)(h - 1 - i) * stride + j];
   return drawBlockClipped(dx, dy, dw, dh, rotBuf, dw);
 }
 
-bool tft_output(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t* bitmap) {
-  if (rotEnabled) return tft_output_rot(x, y, w, h, bitmap);
+// 绘制一块解码像素;w 为有效宽,stride 为行跨度(均来自 JPEGDRAW)
+// JPEGDEC 每次回调已是合并的大块(≤2048 像素),直接逐块绘制即可,
+// 不再走为 TJpgDec 8x8 小块设计的 bandAccum 行带累积(其光栅连续性假设在 JPEGDEC 块下易错位)
+static bool tft_output(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t stride, uint16_t* bitmap) {
+  if (rotEnabled) return tft_output_rot(x, y, w, h, stride, bitmap);
 
-  // 非旋转:先裁剪到屏幕范围(负偏移支持,步长 stride 与 w 解耦),再尽量累积行带
+  // 非旋转:裁剪到屏幕范围(负偏移支持,步长 stride 与 w 解耦),单次 SPI 传输
   const uint16_t* pixels = bitmap;
-  uint16_t stride = w;
-  if (x < 0) { int32_t cut = -x; if (cut >= (int16_t)w) return 1; pixels += cut; w -= cut; x = 0; }
-  if (y < 0) { int32_t cut = -y; if (cut >= (int16_t)h) return 1; pixels += (int32_t)cut * stride; h -= cut; y = 0; }
-  if (x >= LCD_W || y >= LCD_H) return 1;
+  if (x < 0) { int32_t cut = -x; if (cut >= (int16_t)w) return true; pixels += cut; w -= cut; x = 0; }
+  if (y < 0) { int32_t cut = -y; if (cut >= (int16_t)h) return true; pixels += (int32_t)cut * stride; h -= cut; y = 0; }
+  if (x >= LCD_W || y >= LCD_H) return true;
   if (x + w > LCD_W) w = LCD_W - x;
   if (y + h > LCD_H) h = LCD_H - y;
-  if (w == 0 || h == 0) return 1;
+  if (w == 0 || h == 0) return true;
 
-  if (!bandAccum(x, y, w, h, pixels, stride)) {
-    if (!drawBlockClipped(x, y, w, h, pixels, stride)) return 0;
+  return drawBlockClipped(x, y, w, h, pixels, stride);
+}
+
+// JPEGDEC 绘制回调:把 JPEGDRAW 块转给 tft_output,返回 1 继续 / 0 中止解码
+static uint32_t jpegDrawDiag = 0;
+int jpegDraw(JPEGDRAW *pDraw) {
+  // 仅前几帧打印回调块坐标,便于定位错位(正常烧录稳定后可删除)
+  if (statFrames < 2 && jpegDrawDiag < 16) {
+    Serial.printf("[JDG] x=%d y=%d iW=%d used=%d iH=%d stride=%d\n",
+                  pDraw->x, pDraw->y, pDraw->iWidth, pDraw->iWidthUsed,
+                  pDraw->iHeight, pDraw->iWidth);
+    jpegDrawDiag++;
   }
-  return 1;
+  return tft_output(pDraw->x, pDraw->y,
+                    (uint16_t)pDraw->iWidthUsed, (uint16_t)pDraw->iHeight,
+                    (uint16_t)pDraw->iWidth, pDraw->pPixels) ? 1 : 0;
 }
 
 // ---------- LCD 初始化(与 v3 完全相同) ----------
@@ -884,12 +943,21 @@ bool lcd_init() {
   pinMode(PIN_LCD_BL, OUTPUT);
   digitalWrite(PIN_LCD_BL, HIGH);
 
+  lcdTransDoneSem = xSemaphoreCreateBinary();
+  if (lcdTransDoneSem == NULL) {
+    Serial.println("[LCD] failed to create trans-done semaphore");
+    return false;
+  }
+
   spi_bus_config_t buscfg = {
     .mosi_io_num = PIN_LCD_MOSI,
     .miso_io_num = -1,
     .sclk_io_num = PIN_LCD_SCLK,
     .quadwp_io_num = -1,
     .quadhd_io_num = -1,
+    // 保持与已验证稳定的原值一致:行带(20KB)由 esp_lcd 自动分块传输。
+    // 曾试过放大到 20KB 单次 DMA 传输,但未经真机验证且疑似导致花屏,故回退;
+    // 待画面确认正常后,可再小步尝试 LCD_W * 8 * 2 等中间值找提速平衡点。
     .max_transfer_sz = LCD_W * 2,
     .flags = SPICOMMON_BUSFLAG_MASTER,
   };
@@ -903,7 +971,7 @@ bool lcd_init() {
     .spi_mode = 3,
     .pclk_hz = LCD_PCLK_HZ,
     .trans_queue_depth = 10,
-    .on_color_trans_done = NULL,
+    .on_color_trans_done = lcd_on_color_trans_done,
     .user_ctx = NULL,
     .lcd_cmd_bits = 8,
     .lcd_param_bits = 8,
@@ -985,9 +1053,8 @@ void setup() {
     Serial.println("[TOUCH] Warning: FT6336U not found! Check SDA=11/SCL=9 wiring.");
   }
 
-  TJpgDec.setJpgScale(1);
-  TJpgDec.setSwapBytes(true);
-  TJpgDec.setCallback(tft_output);
+  // 像素类型每帧在 openRAM 后设置(见 decode_and_draw);缩放/偏移也按内容动态决定
+  jpegDec.setPixelType(RGB565_BIG_ENDIAN);
 
   // 连接 WiFi(30 秒超时)
   drawText(10, 40, "Waiting WiFi...", COLOR_WHITE, COLOR_BLACK, 2);
@@ -1056,8 +1123,10 @@ void loop() {
   }
   if (!wifiWasUp && wifiUp) {
     Serial.printf("[WIFI] Reconnected! IP: %s\n", WiFi.localIP().toString().c_str());
+    xSemaphoreTake(spiMutex, portMAX_DELAY);
     fillScreen(COLOR_BLACK);
     drawText(10, 10, WiFi.localIP().toString().c_str(), COLOR_WHITE, COLOR_BLACK, 2);
+    xSemaphoreGive(spiMutex);
   }
   wifiWasUp = wifiUp;
 

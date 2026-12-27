@@ -9,7 +9,7 @@ MJPEG-over-HTTP 流的软件/App 都可以直接往屏幕上投。
 |---|---|
 | 屏幕 | ST7789 320x240 SPI(MOSI=17 SCLK=18 DC=15 RST=7 CS=6 BL=8) |
 | 触摸 | FT6336U I2C(SDA=11 SCL=9 RST=10 INT=13) |
-| 解码 | TJpg_Decoder 软件解码,esp_lcd 分块绘制 |
+| 解码 | JPEGDEC 软件解码(启用 ESP32-S3 SIMD 加速),esp_lcd 分块绘制 |
 
 ## 目录结构
 
@@ -68,7 +68,8 @@ python tools/push_screen.py --esp32 <ESP32_IP> --fps 15 --quality 35
 ## 编译烧录
 
 - Arduino IDE,开发板 **ESP32S3**,启用 **PSRAM(OPI)**,分区建议 Huge APP;
-- 需要安装库:**TJpg_Decoder**(Bodmer),其余(WiFi/Wire)为 esp32 核心自带;
+- 需要安装库:**JPEGDEC**(bitbank2,建议 1.6.0+,含 ESP32-S3 SIMD 汇编优化;会自动装依赖 `bb_spi_lcd`),其余(WiFi/Wire)为 esp32 核心自带;
+  - SIMD 由库在 IDF 5.3(Arduino core 3.x)+ ESP32-S3 上自动启用(`dsps_fft2r_sc16_aes3_enabled=1`),无需手动配置;320×240 解码约 20~35ms,较原 TJpg_Decoder(~55ms)快约 1.6~2.4×
 - WiFi 账号在配置区 `ssid` / `password` 修改。
 
 ## 协议兼容性说明
